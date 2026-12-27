@@ -1,0 +1,140 @@
+# Build and test golang.org/x/net on the ali-security fork.
+# Upstream (go.googlesource.com/net) has no GitHub Actions CI; it is tested by
+# the Go project's LUCI builders with `go test ./...` on the supported Go
+# releases. This workflow reproduces that: it produces the module zip with
+# golang.org/x/mod/zip.CreateFromDir (the proxy's own packing rules) and runs
+# the full test suite on Go 1.24 (the go.mod floor) and Go 1.25.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated Go test names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: go ${{ matrix.go }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.24.7", "1.25.1"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Produce module zip
+        if: matrix.go == '1.25.1'
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the tree without .github/: upstream ships no
+          # .github directory, and this workflow must not enter the module zip.
+          SRC="$RUNNER_TEMP/modsrc"
+          mkdir -p "$SRC" "$RUNNER_TEMP/zipper" build_output
+          tar --exclude=./.git --exclude=./.github --exclude=./build_output -cf - . | tar -xf - -C "$SRC"
+          cat > "$RUNNER_TEMP/zipper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          OUT="$PWD/build_output/v0.45.0.zip"
+          cd "$RUNNER_TEMP/zipper"
+          go mod init example.com/zipper
+          go get golang.org/x/mod@v0.28.0
+          go run . golang.org/x/net v0.45.0 "$SRC" "$OUT"
+          unzip -l "$OUT" | tail -n 1
+
+      - name: Build
+        run: go build ./...
+
+      # -vet=off: go test's built-in vet pass is a static-analysis gate, not a test.
+      - name: Test
+        shell: bash
+        run: |
+          set -eo pipefail
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            go test -vet=off -v -run "^($(echo "$FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+            awk '/^[[:space:]]*--- PASS/{p++} /^[[:space:]]*--- FAIL/{f++} END{printf "SCOPED TEST SUMMARY: %d passed, %d failed\n", p, f}' "$RUNNER_TEMP/scoped.log"
+          else
+            # TestTransportExternal (http2/transport_test.go) only runs with
+            # -extnet; the runner has internet, so run it here instead of
+            # leaving it skipped. Its body dumps the fetched page, kept out of the log.
+            # transport_test.go is built only on go1.25+ (//go:build go1.25 ||
+            # goexperiment.synctest), so this runs on the Go 1.25 leg only.
+            if [ "${{ matrix.go }}" = "1.25.1" ]; then
+              go test -vet=off -v -run '^TestTransportExternal$' ./http2 -extnet > "$RUNNER_TEMP/extnet.log" 2>&1 || { tail -n 50 "$RUNNER_TEMP/extnet.log"; exit 1; }
+              awk '/^(=== RUN|--- |ok|FAIL|PASS)/' "$RUNNER_TEMP/extnet.log"
+            fi
+            set +e
+            go test -vet=off -v ./... > "$RUNNER_TEMP/full.log" 2>&1
+            rc=$?
+            set -e
+            # Full -v output is very long; print per-package results and any
+            # failure output, then keep the skip report and summary as the last
+            # lines of the log.
+            awk '/^(ok|FAIL|\?|panic)/' "$RUNNER_TEMP/full.log"
+            if [ $rc -ne 0 ]; then
+              echo "::group::failing test output"
+              awk '/--- FAIL|^panic/{c=40} c>0{print; c--}' "$RUNNER_TEMP/full.log"
+              echo "::endgroup::"
+            fi
+            echo "================ SKIPPED TESTS (grouped by reason) ================"
+            # go test -v streams t.Skip messages before the "--- SKIP" line, so
+            # remember the last log line seen for each test and use it as the reason.
+            awk '
+              /^=== (RUN|CONT|NAME|PAUSE)/ { cur=$3; next }
+              /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / { l=$0; sub(/^[[:space:]]+/, "", l); last[cur]=l; next }
+              /^[[:space:]]*--- SKIP: / { name=$3; reason=last[name]; if (reason=="") reason="(no message)"; r[reason]=r[reason] " " name; n[reason]++ }
+              END { for (k in r) printf "SKIP (%d) [%s]:%s\n", n[k], k, r[k] }
+            ' "$RUNNER_TEMP/full.log" | sort | cut -c1-600
+            if [ -f "$RUNNER_TEMP/extnet.log" ]; then echo "NOTE: TestTransportExternal is skipped in the full run without -extnet; it ran separately with -extnet above: $(awk '/^--- (PASS|FAIL|SKIP): TestTransportExternal/' "$RUNNER_TEMP/extnet.log")"; fi
+            awk '
+              /^[[:space:]]*--- PASS/{p++} /^--- PASS/{tp++} /^[[:space:]]*--- FAIL/{f++} /^[[:space:]]*--- SKIP/{s++}
+              /^ok[[:space:]]/{ok++} /^FAIL[[:space:]]/{pf++}
+              END{printf "TEST SUMMARY: %d passed (incl. subtests), %d top-level passed, %d failed, %d skipped; packages ok: %d, packages failed: %d\n", p, tp, f, s, ok, pf}
+            ' "$RUNNER_TEMP/full.log"
+            exit $rc
+          fi
+
+      - name: Upload module zip
+        if: matrix.go == '1.25.1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: build_output/v0.45.0.zip
+          if-no-files-found: error
